@@ -1,0 +1,4 @@
+# 換行格式固定,避免 Windows 把 .sh 改成 CRLF 而無法執行
+*.sh      text eol=lf
+*.command text eol=lf
+*.bat     text eol=crlf
