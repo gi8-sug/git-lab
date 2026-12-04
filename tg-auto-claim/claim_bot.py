@@ -14,7 +14,6 @@ import asyncio
 import configparser
 import logging
 import os
-import random
 import re
 import sys
 from urllib.parse import parse_qs, urlparse
@@ -77,7 +76,7 @@ def load_config():
         "trigger": split_list(w.get("trigger_keywords", "")),
         "include": split_list(b.get("include_keywords", "")),
         "exclude": split_list(b.get("exclude_keywords", "")),
-        "delay_ms": max(0, b.getint("delay_ms", fallback=0)),
+        "delay_ms": max(0, b.getint("delay_ms", fallback=2600)),
         "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
         "forward_enabled": s.getboolean("enabled", fallback=True),
     }
@@ -222,7 +221,9 @@ async def run(cfg, test_mode):
     dm_ids = await resolve_ids(client, cfg["dm_from"], "私訊來源") if cfg["dm_from"] else set()
 
     done = set()          # 已處理過的 (chat_id, msg_id)，避免重複按
+    first_seen = {}       # (chat_id, msg_id) -> 第一次看到這則訊息的時間
     lock = asyncio.Lock()
+    loop = asyncio.get_running_loop()
 
     async def handle_group(event):
         msg = event.message
@@ -233,6 +234,10 @@ async def run(cfg, test_mode):
             return
         key = (event.chat_id, msg.id)
         async with lock:
+            if key not in first_seen:
+                if len(first_seen) > 500:
+                    first_seen.clear()
+                first_seen[key] = loop.time()
             if key in done:
                 return
             action = pick_button(msg, cfg)
@@ -244,12 +249,16 @@ async def run(cfg, test_mode):
             done.add(key)
 
         kind, payload = action
+        # 從第一次看到訊息開始算，滿 delay_ms 才按；按鈕比較晚出現就立刻按
+        wait = first_seen[key] + cfg["delay_ms"] / 1000 - loop.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        elapsed = loop.time() - first_seen[key]
         if test_mode:
-            log.info("[測試] 群發 %s：會按 %s", dispatch_id(text),
-                     payload[0] if kind == "callback" else f"/start {payload[1]}")
+            log.info("[測試] 群發 %s：會在訊息出現後 %.2f 秒按 %s", dispatch_id(text),
+                     elapsed, payload[0] if kind == "callback" else f"/start {payload[1]}")
             return
-        if cfg["delay_ms"]:
-            await asyncio.sleep(cfg["delay_ms"] / 1000 * random.uniform(0.9, 1.1))
+        log.info("群發 %s：訊息出現後 %.2f 秒，按下", dispatch_id(text), elapsed)
         try:
             if kind == "callback":
                 ans = await client(GetBotCallbackAnswerRequest(
