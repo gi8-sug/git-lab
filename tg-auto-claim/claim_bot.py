@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 from telethon import TelegramClient, events, utils
@@ -250,9 +251,12 @@ async def run(cfg, test_mode):
             btn_at = loop.time()
 
         kind, payload = action
-        log.info("群發 %s：按鈕「%s」在訊息出現後 %.2f 秒出現%s", dispatch_id(text),
-                 payload[0] if kind == "callback" else "連結",
-                 btn_at - first_seen[key], source)
+        # 用 Telegram 伺服器的時間（只到秒）估計訊息送到手機時已經晚了多久
+        ts = msg.edit_date or msg.date
+        lag = (datetime.now(timezone.utc) - ts).total_seconds() if ts else float("nan")
+        log.info("群發 %s：按鈕「%s」在訊息出現後 %.2f 秒出現%s（距伺服器時間約 %.1f 秒）",
+                 dispatch_id(text), payload[0] if kind == "callback" else "連結",
+                 btn_at - first_seen[key], source, lag)
         # delay_from = message：從訊息出現開始算；button：從按鈕出現開始算
         base = btn_at if cfg["delay_from"] == "button" else first_seen[key]
         wait = base + cfg["delay_ms"] / 1000 - loop.time()
@@ -267,10 +271,12 @@ async def run(cfg, test_mode):
         log.info("群發 %s：%s，按下", dispatch_id(text), timing)
         try:
             if kind == "callback":
+                t0 = loop.time()
                 ans = await client(GetBotCallbackAnswerRequest(
                     peer=await get_input_chat(), msg_id=msg.id, data=payload[1]))
-                log.info("群發 %s：已按「%s」，回應：%s", dispatch_id(text),
-                         payload[0], getattr(ans, "message", None) or "（無）")
+                log.info("群發 %s：已按「%s」（來回 %.2f 秒），回應：%s", dispatch_id(text),
+                         payload[0], loop.time() - t0,
+                         getattr(ans, "message", None) or "（無）")
             else:
                 bot, start = payload
                 await client.send_message(bot, f"/start {start}")
