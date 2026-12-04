@@ -79,8 +79,8 @@ def load_config():
         "exclude": split_list(b.get("exclude_keywords", "")),
         "delay_ms": max(0, b.getint("delay_ms", fallback=2600)),
         "delay_from": (b.get("delay_from", "message").strip().lower() or "message"),
-        "poll_seconds": max(0.0, b.getfloat("poll_seconds", fallback=10)),
-        "poll_interval": max(0.1, b.getfloat("poll_interval", fallback=0.3)),
+        "poll_seconds": max(0.0, b.getfloat("poll_seconds", fallback=60)),
+        "poll_interval": max(0.1, b.getfloat("poll_interval", fallback=0.4)),
         "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
         "forward_enabled": s.getboolean("enabled", fallback=True),
     }
@@ -226,7 +226,6 @@ async def run(cfg, test_mode):
 
     done = set()          # 已處理過的 (chat_id, msg_id)，避免重複按
     first_seen = {}       # (chat_id, msg_id) -> 第一次看到這則訊息的時間
-    polling = set()       # 正在主動檢查按鈕的訊息
     lock = asyncio.Lock()
     loop = asyncio.get_running_loop()
 
@@ -293,33 +292,51 @@ async def run(cfg, test_mode):
             log.exception("群發 %s：按按鈕失敗：%s", dispatch_id(text), e)
         return True
 
-    async def poll_for_button(msg, chat_id, get_input_chat):
-        """Telegram 不一定會推送「訊息被編輯」，所以主動去查按鈕出現了沒。"""
-        key = (chat_id, msg.id)
-        text = msg.raw_text or ""
-        m = msg
+    pending = {}          # 等待按鈕出現的群發：key -> 資料
+    poller_task = [None]
+
+    async def poller():
+        """Telegram 不一定會推送「訊息被編輯」，所以主動去查按鈕出現了沒。
+        所有等待中的群發合併成一個請求，避免請求太多被限速。"""
         try:
-            peer = await get_input_chat()
-            steps = int(cfg["poll_seconds"] / cfg["poll_interval"])
-            for _ in range(steps):
+            while pending:
                 await asyncio.sleep(cfg["poll_interval"])
-                if key in done:
-                    return
-                m = await client.get_messages(peer, ids=msg.id)
-                if m is None:
-                    log.info("群發 %s：訊息已被刪除", dispatch_id(text))
-                    return
-                if await process(m, chat_id, get_input_chat, "（主動檢查發現）"):
-                    return
-            if key not in done:
-                log.info("群發 %s：%s 秒內都沒看到可按的按鈕：%s", dispatch_id(text),
-                         cfg["poll_seconds"], button_summary(m))
-        except FloodWaitError as e:
-            log.warning("主動檢查被 Telegram 限速，要等 %s 秒", e.seconds)
-        except Exception as e:  # noqa: BLE001
-            log.warning("群發 %s：主動檢查失敗：%s", dispatch_id(text), e)
+                now = loop.time()
+                by_chat = {}
+                for key, p in list(pending.items()):
+                    if key in done:
+                        pending.pop(key, None)
+                    elif now > p["until"]:
+                        pending.pop(key, None)
+                        log.info("群發 %s：%g 秒內都沒看到可按的按鈕",
+                                 dispatch_id(p["text"]), cfg["poll_seconds"])
+                    else:
+                        by_chat.setdefault(key[0], []).append(key)
+                for chat_id, keys in by_chat.items():
+                    get_input_chat = pending[keys[0]]["get_input_chat"]
+                    try:
+                        ms = await client.get_messages(await get_input_chat(),
+                                                       ids=[k[1] for k in keys])
+                    except FloodWaitError as e:
+                        log.warning("主動檢查被 Telegram 限速，等 %s 秒", e.seconds)
+                        await asyncio.sleep(e.seconds + 1)
+                        continue
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("主動檢查失敗：%s", e)
+                        continue
+                    for k, m in zip(keys, ms):
+                        p = pending.get(k)
+                        if p is None:
+                            continue
+                        if m is None:
+                            pending.pop(k, None)
+                            log.info("群發 %s：訊息已被刪除", dispatch_id(p["text"]))
+                        elif pick_button(m, cfg) is not None:
+                            pending.pop(k, None)
+                            asyncio.create_task(process(m, chat_id, p["get_input_chat"],
+                                                        "（主動檢查發現）"))
         finally:
-            polling.discard(key)
+            poller_task[0] = None
 
     async def handle_group(event):
         msg = event.message
@@ -334,9 +351,11 @@ async def run(cfg, test_mode):
         if await process(msg, event.chat_id, event.get_input_chat):
             return
         key = (event.chat_id, msg.id)
-        if cfg["poll_seconds"] > 0 and key not in polling:
-            polling.add(key)
-            asyncio.create_task(poll_for_button(msg, event.chat_id, event.get_input_chat))
+        if cfg["poll_seconds"] > 0 and key not in pending:
+            pending[key] = {"text": text, "get_input_chat": event.get_input_chat,
+                            "until": loop.time() + cfg["poll_seconds"]}
+            if poller_task[0] is None:
+                poller_task[0] = asyncio.create_task(poller())
 
     client.add_event_handler(handle_group, events.NewMessage(chats=list(group_ids)))
     client.add_event_handler(handle_group, events.MessageEdited(chats=list(group_ids)))
