@@ -152,9 +152,10 @@ def pick_button(message, cfg):
     if not candidates:
         return None
     if cfg["include"]:
-        for text, action in candidates:
-            if any(k in text for k in cfg["include"]):
-                return action
+        for k in cfg["include"]:  # 關鍵字越前面越優先
+            for text, action in candidates:
+                if k in text:
+                    return action
         return None
     return candidates[0][1]
 

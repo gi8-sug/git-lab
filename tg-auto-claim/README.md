@@ -63,18 +63,18 @@ python claim_bot.py --dialogs
 ```
               ID  類型    名稱
   -1001234567890  群組    難哄🏩
-       987654321  機器人  證車機器人  @xxxx_bot
+       987654321  機器人  證車機器人  @TAIWANCAREXCHANGECORPORATION_BOT
 ```
 
-再打開 `nano config.ini`，把它們填進去：
+再打開 `nano config.ini`，把群組 ID 填進 `groups`（證車機器人的帳號已經預先填好）：
 
 ```ini
 [watch]
 groups = -1001234567890
-senders = @xxxx_bot
+senders = @TAIWANCAREXCHANGECORPORATION_BOT
 
 [save]
-forward_dm_from = @xxxx_bot
+forward_dm_from = @TAIWANCAREXCHANGECORPORATION_BOT
 ```
 
 **記得先私訊證車機器人輸入 `/start`**，不然它不能私訊你。
