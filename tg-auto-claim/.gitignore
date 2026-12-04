@@ -1,0 +1,6 @@
+# 金鑰和登入狀態，絕對不能上傳
+config.ini
+*.session
+*.session-journal
+claim.log
+__pycache__/

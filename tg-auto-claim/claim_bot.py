@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Telegram 自動登記 + 轉存到「儲存的訊息」。
+
+用法：
+    python claim_bot.py            # 正常執行（第一次會要你登入）
+    python claim_bot.py --dialogs  # 列出你的群組／機器人和它們的 ID，方便填設定檔
+    python claim_bot.py --test     # 只監聽、印出會按哪個按鈕，但不真的按
+
+設定檔：同資料夾的 config.ini（從 config.example.ini 複製）。
+"""
+
+import argparse
+import asyncio
+import configparser
+import logging
+import os
+import random
+import re
+import sys
+from urllib.parse import parse_qs, urlparse
+
+from telethon import TelegramClient, events, utils
+from telethon.errors import (
+    BotResponseTimeoutError,
+    ChatForwardsRestrictedError,
+    DataInvalidError,
+    FloodWaitError,
+    MessageIdInvalidError,
+)
+from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.ini")
+LOG_PATH = os.path.join(HERE, "claim.log")
+
+log = logging.getLogger("claim")
+
+
+# ---------------------------------------------------------------- 設定 ----
+def split_list(value):
+    return [x.strip() for x in re.split(r"[,，\n]", value or "") if x.strip()]
+
+
+def as_peer(value):
+    """'-1001234' -> int；'@abc' 或 'abc' -> 'abc'。"""
+    value = value.strip()
+    if re.fullmatch(r"-?\d+", value):
+        return int(value)
+    return value.lstrip("@")
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        sys.exit(
+            "找不到 config.ini。請先執行：cp config.example.ini config.ini，"
+            "再用 nano config.ini 填好內容。"
+        )
+    cp = configparser.ConfigParser()
+    cp.read(CONFIG_PATH, encoding="utf-8")
+    t = cp["telegram"]
+    w = cp["watch"]
+    b = cp["buttons"]
+    s = cp["save"]
+    try:
+        api_id = int(t.get("api_id", "").strip())
+    except ValueError:
+        sys.exit("config.ini 的 api_id 要填數字（到 https://my.telegram.org 申請）。")
+    api_hash = t.get("api_hash", "").strip()
+    if not api_hash or api_hash.startswith("填"):
+        sys.exit("config.ini 的 api_hash 還沒填。")
+    return {
+        "api_id": api_id,
+        "api_hash": api_hash,
+        "session": t.get("session_name", "my_account").strip() or "my_account",
+        "groups": [as_peer(x) for x in split_list(w.get("groups", ""))],
+        "senders": [as_peer(x) for x in split_list(w.get("senders", ""))],
+        "trigger": split_list(w.get("trigger_keywords", "")),
+        "include": split_list(b.get("include_keywords", "")),
+        "exclude": split_list(b.get("exclude_keywords", "")),
+        "delay_ms": max(0, b.getint("delay_ms", fallback=0)),
+        "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
+        "forward_enabled": s.getboolean("enabled", fallback=True),
+    }
+
+
+# -------------------------------------------------------------- 按鈕 ----
+def iter_buttons(message):
+    markup = message.reply_markup
+    if not markup or not getattr(markup, "rows", None):
+        return
+    for row in markup.rows:
+        for btn in row.buttons:
+            yield btn
+
+
+def start_payload(url):
+    """t.me/SomeBot?start=XYZ -> ('SomeBot', 'XYZ')；不是 deep link 就回 None。"""
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return None
+    if u.scheme == "tg":
+        q = parse_qs(u.query)
+        if "domain" in q and "start" in q:
+            return q["domain"][0], q["start"][0]
+        return None
+    if u.netloc.lower() not in ("t.me", "telegram.me", "www.t.me"):
+        return None
+    q = parse_qs(u.query)
+    name = u.path.strip("/").split("/")[0]
+    if name and "start" in q:
+        return name, q["start"][0]
+    return None
+
+
+def button_kind(btn):
+    """回傳 ('callback', data)、('url', url) 或 (其他類型名稱, None)。
+
+    新版 Telethon（1.46+）的按鈕是 KeyboardInlineButton，種類放在 btn.type；
+    舊版是 KeyboardButtonCallback / KeyboardButtonUrl。兩種都支援。
+    """
+    t = getattr(btn, "type", None)
+    if t is not None and not isinstance(t, (str, int)):
+        name = type(t).__name__
+        if name == "InlineButtonTypeCallback":
+            return "callback", t.data
+        if name == "InlineButtonTypeUrl":
+            return "url", t.url
+        return name.replace("InlineButtonType", "").replace("ButtonType", ""), None
+    name = type(btn).__name__
+    if name == "KeyboardButtonCallback":
+        return "callback", btn.data
+    if name == "KeyboardButtonUrl":
+        return "url", btn.url
+    return name.replace("KeyboardButton", ""), None
+
+
+def pick_button(message, cfg):
+    """回傳 ('callback', (文字, data)) 或 ('start', (bot, payload))，找不到回 None。"""
+    candidates = []
+    for btn in iter_buttons(message):
+        text = getattr(btn, "text", "") or ""
+        if any(k in text for k in cfg["exclude"]):
+            continue
+        kind, value = button_kind(btn)
+        if kind == "callback":
+            candidates.append((text, ("callback", (text, value))))
+        elif kind == "url":
+            sp = start_payload(value)
+            if sp:
+                candidates.append((text, ("start", sp)))
+    if not candidates:
+        return None
+    if cfg["include"]:
+        for text, action in candidates:
+            if any(k in text for k in cfg["include"]):
+                return action
+        return None
+    return candidates[0][1]
+
+
+def button_summary(message):
+    out = []
+    for btn in iter_buttons(message):
+        kind = button_kind(btn)[0]
+        out.append(f"[{kind}] {getattr(btn, 'text', '')}")
+    return " | ".join(out) or "（沒有按鈕）"
+
+
+def dispatch_id(text):
+    m = re.search(r"群發編號\s*[:：]\s*([A-Za-z0-9]+)", text or "")
+    return m.group(1) if m else "?"
+
+
+# -------------------------------------------------------------- 主程式 ----
+async def resolve_ids(client, peers, what):
+    ids = set()
+    for p in peers:
+        try:
+            ent = await client.get_entity(p)
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"找不到{what}「{p}」：{e}\n可以先用 --dialogs 查正確的 ID。")
+        ids.add(utils.get_peer_id(ent))
+        log.info("%s：%s（ID %s）", what, utils.get_display_name(ent) or p,
+                 utils.get_peer_id(ent))
+    return ids
+
+
+async def list_dialogs(client):
+    print(f"{'ID':>16}  類型    名稱")
+    async for d in client.iter_dialogs():
+        if d.is_user and not getattr(d.entity, "bot", False):
+            continue  # 一般私人對話不列，避免太長
+        kind = "機器人" if d.is_user else ("頻道" if d.is_channel and not d.is_group else "群組")
+        uname = getattr(d.entity, "username", None)
+        extra = f"  @{uname}" if uname else ""
+        print(f"{d.id:>16}  {kind:<6}  {d.name}{extra}")
+
+
+async def dialogs_main(cfg):
+    client = TelegramClient(os.path.join(HERE, cfg["session"]),
+                            cfg["api_id"], cfg["api_hash"])
+    await client.start()
+    try:
+        await list_dialogs(client)
+    finally:
+        await client.disconnect()
+
+
+async def run(cfg, test_mode):
+    client = TelegramClient(os.path.join(HERE, cfg["session"]),
+                            cfg["api_id"], cfg["api_hash"])
+    await client.start()  # 第一次會問手機號碼和驗證碼
+    me = await client.get_me()
+    log.info("已登入：%s", utils.get_display_name(me))
+
+    if not cfg["groups"]:
+        sys.exit("config.ini 的 groups 還沒填。")
+    group_ids = await resolve_ids(client, cfg["groups"], "群組")
+    sender_ids = await resolve_ids(client, cfg["senders"], "發送者") if cfg["senders"] else set()
+    dm_ids = await resolve_ids(client, cfg["dm_from"], "私訊來源") if cfg["dm_from"] else set()
+
+    done = set()          # 已處理過的 (chat_id, msg_id)，避免重複按
+    lock = asyncio.Lock()
+
+    async def handle_group(event):
+        msg = event.message
+        if sender_ids and msg.sender_id not in sender_ids:
+            return
+        text = msg.raw_text or ""
+        if cfg["trigger"] and not any(k in text for k in cfg["trigger"]):
+            return
+        key = (event.chat_id, msg.id)
+        async with lock:
+            if key in done:
+                return
+            action = pick_button(msg, cfg)
+            if action is None:
+                # 按鈕可能晚一點才用「編輯訊息」加上去，先不要標記 done
+                log.info("偵測到群發 %s，但還沒有可按的按鈕：%s",
+                         dispatch_id(text), button_summary(msg))
+                return
+            done.add(key)
+
+        kind, payload = action
+        if test_mode:
+            log.info("[測試] 群發 %s：會按 %s", dispatch_id(text),
+                     payload[0] if kind == "callback" else f"/start {payload[1]}")
+            return
+        if cfg["delay_ms"]:
+            await asyncio.sleep(cfg["delay_ms"] / 1000 * random.uniform(0.9, 1.1))
+        try:
+            if kind == "callback":
+                ans = await client(GetBotCallbackAnswerRequest(
+                    peer=await event.get_input_chat(), msg_id=msg.id, data=payload[1]))
+                log.info("群發 %s：已按「%s」，回應：%s", dispatch_id(text),
+                         payload[0], getattr(ans, "message", None) or "（無）")
+            else:
+                bot, start = payload
+                await client.send_message(bot, f"/start {start}")
+                log.info("群發 %s：已對 @%s 送出 /start %s", dispatch_id(text), bot, start)
+        except BotResponseTimeoutError:
+            # 機器人沒回應彈窗，不代表沒登記到
+            log.info("群發 %s：已按「%s」（機器人沒有回應訊息）", dispatch_id(text),
+                     payload[0])
+        except (DataInvalidError, MessageIdInvalidError) as e:
+            log.warning("群發 %s：按鈕已失效（%s）", dispatch_id(text), e)
+        except FloodWaitError as e:
+            log.warning("被 Telegram 限速，要等 %s 秒", e.seconds)
+        except Exception as e:  # noqa: BLE001
+            log.exception("群發 %s：按按鈕失敗：%s", dispatch_id(text), e)
+
+    client.add_event_handler(handle_group, events.NewMessage(chats=list(group_ids)))
+    client.add_event_handler(handle_group, events.MessageEdited(chats=list(group_ids)))
+
+    if cfg["forward_enabled"] and dm_ids:
+        async def handle_dm(event):
+            if test_mode:
+                log.info("[測試] 收到私訊 %s，會轉存", event.message.id)
+                return
+            try:
+                await client.forward_messages("me", event.message)
+                log.info("已轉存私訊 %s 到「儲存的訊息」", event.message.id)
+            except ChatForwardsRestrictedError:
+                # 對方開了禁止轉傳，不嘗試繞過，只留提醒
+                name = utils.get_display_name(await event.get_chat())
+                await client.send_message(
+                    "me", f"⚠️ {name} 傳來受保護的內容（禁止轉傳），請到原對話查看。")
+                log.info("私訊 %s 受保護，無法轉傳，已留提醒", event.message.id)
+            except FloodWaitError as e:
+                log.warning("被 Telegram 限速，要等 %s 秒", e.seconds)
+            except Exception as e:  # noqa: BLE001
+                log.exception("轉存失敗：%s", e)
+
+        client.add_event_handler(
+            handle_dm, events.NewMessage(chats=list(dm_ids), incoming=True))
+
+    log.info("開始監聽%s。按 Ctrl+C 結束。", "（測試模式，不會真的按）" if test_mode else "")
+    await client.run_until_disconnected()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Telegram 自動登記 + 轉存")
+    ap.add_argument("--dialogs", action="store_true", help="列出群組／機器人 ID")
+    ap.add_argument("--test", action="store_true", help="只看不按")
+    args = ap.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(message)s",
+        datefmt="%m-%d %H:%M:%S",
+        handlers=[logging.StreamHandler(),
+                  logging.FileHandler(LOG_PATH, encoding="utf-8")],
+    )
+    logging.getLogger("telethon").setLevel(logging.WARNING)
+
+    cfg = load_config()
+    if args.dialogs:
+        asyncio.run(dialogs_main(cfg))
+        return
+    try:
+        asyncio.run(run(cfg, args.test))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
