@@ -77,6 +77,7 @@ def load_config():
         "include": split_list(b.get("include_keywords", "")),
         "exclude": split_list(b.get("exclude_keywords", "")),
         "delay_ms": max(0, b.getint("delay_ms", fallback=2600)),
+        "delay_from": (b.get("delay_from", "message").strip().lower() or "message"),
         "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
         "forward_enabled": s.getboolean("enabled", fallback=True),
     }
@@ -247,18 +248,23 @@ async def run(cfg, test_mode):
                          dispatch_id(text), button_summary(msg))
                 return
             done.add(key)
+            btn_at = loop.time()
 
         kind, payload = action
-        # 從第一次看到訊息開始算，滿 delay_ms 才按；按鈕比較晚出現就立刻按
-        wait = first_seen[key] + cfg["delay_ms"] / 1000 - loop.time()
+        log.info("群發 %s：按鈕「%s」在訊息出現後 %.2f 秒出現", dispatch_id(text),
+                 payload[0] if kind == "callback" else "連結", btn_at - first_seen[key])
+        # delay_from = message：從訊息出現開始算；button：從按鈕出現開始算
+        base = btn_at if cfg["delay_from"] == "button" else first_seen[key]
+        wait = base + cfg["delay_ms"] / 1000 - loop.time()
         if wait > 0:
             await asyncio.sleep(wait)
-        elapsed = loop.time() - first_seen[key]
+        now = loop.time()
+        timing = "訊息出現後 %.2f 秒、按鈕出現後 %.2f 秒" % (now - first_seen[key], now - btn_at)
         if test_mode:
-            log.info("[測試] 群發 %s：會在訊息出現後 %.2f 秒按 %s", dispatch_id(text),
-                     elapsed, payload[0] if kind == "callback" else f"/start {payload[1]}")
+            log.info("[測試] 群發 %s：會在%s按 %s", dispatch_id(text), timing,
+                     payload[0] if kind == "callback" else f"/start {payload[1]}")
             return
-        log.info("群發 %s：訊息出現後 %.2f 秒，按下", dispatch_id(text), elapsed)
+        log.info("群發 %s：%s，按下", dispatch_id(text), timing)
         try:
             if kind == "callback":
                 ans = await client(GetBotCallbackAnswerRequest(
@@ -317,7 +323,7 @@ def main():
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s %(message)s",
+        format="%(asctime)s.%(msecs)03d %(message)s",
         datefmt="%m-%d %H:%M:%S",
         handlers=[logging.StreamHandler(),
                   logging.FileHandler(LOG_PATH, encoding="utf-8")],
