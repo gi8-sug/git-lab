@@ -98,9 +98,9 @@ python claim_bot.py --test
 ```
 
 - 會自動開啟「喚醒鎖」（通知列會出現 Termux 的常駐通知），讓手機休眠時程式也繼續跑。
-- 程式出錯或斷網會在 10 秒後自動重開。
+- 程式意外結束會在 10 秒後自動重開（按 Ctrl+C 停止的不會）。
 - 紀錄存在 `claim.log`，可以用 `tail -n 50 claim.log` 查看。
-- 要停止：按 `Ctrl+C` 兩次，再到通知列按 Termux 通知的「Release wakelock」。
+- 要停止：按一次 `Ctrl+C`，程式會完全停止並關掉防休眠。
 
 之後每次重開手機，打開 Termux 輸入：
 

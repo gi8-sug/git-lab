@@ -342,24 +342,46 @@ async def run(cfg, test_mode):
     client.add_event_handler(handle_group, events.MessageEdited(chats=list(group_ids)))
 
     if cfg["forward_enabled"] and dm_ids:
+        queue = asyncio.Queue()
+
+        async def forward_one(event):
+            mid = event.message.id
+            for attempt in range(1, 6):
+                try:
+                    await client.forward_messages("me", event.message)
+                    log.info("已轉存私訊 %s 到「儲存的訊息」", mid)
+                    return
+                except ChatForwardsRestrictedError:
+                    # 對方開了禁止轉傳，不嘗試繞過，只留提醒
+                    name = utils.get_display_name(await event.get_chat())
+                    await client.send_message(
+                        "me", f"⚠️ {name} 傳來受保護的內容（禁止轉傳），請到原對話查看。")
+                    log.info("私訊 %s 受保護，無法轉傳，已留提醒", mid)
+                    return
+                except FloodWaitError as e:
+                    log.warning("轉存私訊 %s 被限速，等 %s 秒再試", mid, e.seconds)
+                    await asyncio.sleep(e.seconds + 1)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("轉存私訊 %s 失敗（第 %s 次）：%s", mid, attempt, e)
+                    await asyncio.sleep(2 * attempt)
+            log.error("私訊 %s 轉存失敗，請到與機器人的對話手動查看", mid)
+
+        async def forward_worker():
+            while True:
+                event = await queue.get()
+                try:
+                    await forward_one(event)
+                finally:
+                    queue.task_done()
+                await asyncio.sleep(0.5)  # 一個一個慢慢轉，避免太密被拒絕
+
         async def handle_dm(event):
             if test_mode:
                 log.info("[測試] 收到私訊 %s，會轉存", event.message.id)
                 return
-            try:
-                await client.forward_messages("me", event.message)
-                log.info("已轉存私訊 %s 到「儲存的訊息」", event.message.id)
-            except ChatForwardsRestrictedError:
-                # 對方開了禁止轉傳，不嘗試繞過，只留提醒
-                name = utils.get_display_name(await event.get_chat())
-                await client.send_message(
-                    "me", f"⚠️ {name} 傳來受保護的內容（禁止轉傳），請到原對話查看。")
-                log.info("私訊 %s 受保護，無法轉傳，已留提醒", event.message.id)
-            except FloodWaitError as e:
-                log.warning("被 Telegram 限速，要等 %s 秒", e.seconds)
-            except Exception as e:  # noqa: BLE001
-                log.exception("轉存失敗：%s", e)
+            await queue.put(event)
 
+        asyncio.create_task(forward_worker())
         client.add_event_handler(
             handle_dm, events.NewMessage(chats=list(dm_ids), incoming=True))
 
@@ -389,7 +411,7 @@ def main():
     try:
         asyncio.run(run(cfg, args.test))
     except KeyboardInterrupt:
-        pass
+        sys.exit(130)  # 讓 run.sh 知道是使用者按 Ctrl+C，不要自動重開
 
 
 if __name__ == "__main__":
