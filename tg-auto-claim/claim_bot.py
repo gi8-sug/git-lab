@@ -81,6 +81,7 @@ def load_config():
         "delay_from": (b.get("delay_from", "message").strip().lower() or "message"),
         "poll_seconds": max(0.0, b.getfloat("poll_seconds", fallback=60)),
         "poll_interval": max(0.1, b.getfloat("poll_interval", fallback=0.4)),
+        "watchdog_seconds": max(0.0, b.getfloat("watchdog_seconds", fallback=20)),
         "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
         "forward_enabled": s.getboolean("enabled", fallback=True),
     }
@@ -338,8 +339,19 @@ async def run(cfg, test_mode):
         finally:
             poller_task[0] = None
 
+    last_event_id = {}    # 群組 -> 收到推送的最新訊息 ID（看門狗用來判斷推送有沒有斷）
+
+    def add_pending(key, text, get_input_chat):
+        if cfg["poll_seconds"] > 0 and key not in pending:
+            pending[key] = {"text": text, "get_input_chat": get_input_chat,
+                            "until": loop.time() + cfg["poll_seconds"]}
+            if poller_task[0] is None:
+                poller_task[0] = asyncio.create_task(poller())
+
     async def handle_group(event):
         msg = event.message
+        if msg.id > last_event_id.get(event.chat_id, 0):
+            last_event_id[event.chat_id] = msg.id
         if sender_ids and msg.sender_id not in sender_ids:
             return
         text = msg.raw_text or ""
@@ -350,12 +362,7 @@ async def run(cfg, test_mode):
             return
         if await process(msg, event.chat_id, event.get_input_chat):
             return
-        key = (event.chat_id, msg.id)
-        if cfg["poll_seconds"] > 0 and key not in pending:
-            pending[key] = {"text": text, "get_input_chat": event.get_input_chat,
-                            "until": loop.time() + cfg["poll_seconds"]}
-            if poller_task[0] is None:
-                poller_task[0] = asyncio.create_task(poller())
+        add_pending((event.chat_id, msg.id), text, event.get_input_chat)
 
     client.add_event_handler(handle_group, events.NewMessage(chats=list(group_ids)))
     client.add_event_handler(handle_group, events.MessageEdited(chats=list(group_ids)))
@@ -404,8 +411,64 @@ async def run(cfg, test_mode):
         client.add_event_handler(
             handle_dm, events.NewMessage(chats=list(dm_ids), incoming=True))
 
+    restart = [False]
+
+    async def watchdog():
+        """定期抓群組最新訊息：補抓 Telegram 沒推送的群發；推送斷掉就重新連線。"""
+        peers = {gid: await client.get_input_entity(gid) for gid in group_ids}
+        stale = {gid: 0 for gid in group_ids}
+        for gid, peer in peers.items():  # 以開始時的最新訊息為起點
+            ms = await client.get_messages(peer, limit=1)
+            last_event_id[gid] = max(last_event_id.get(gid, 0), ms[0].id if ms else 0)
+        while True:
+            await asyncio.sleep(cfg["watchdog_seconds"])
+            for gid, peer in peers.items():
+                try:
+                    ms = await client.get_messages(peer, limit=10)
+                except FloodWaitError as e:
+                    await asyncio.sleep(e.seconds + 1)
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    log.warning("看門狗檢查失敗：%s", e)
+                    continue
+                if not ms:
+                    continue
+
+                async def getter(peer=peer):
+                    return peer
+                now_utc = datetime.now(timezone.utc)
+                for m in reversed(ms):
+                    key = (gid, m.id)
+                    if key in done or key in first_seen or key in pending:
+                        continue
+                    if sender_ids and m.sender_id not in sender_ids:
+                        continue
+                    text = m.raw_text or ""
+                    if cfg["trigger"] and not any(k in text for k in cfg["trigger"]):
+                        continue
+                    if m.date and (now_utc - m.date).total_seconds() > 120:
+                        continue
+                    log.info("群發 %s：Telegram 沒推送，由看門狗補抓", dispatch_id(text))
+                    if not await process(m, gid, getter, "（看門狗補抓）"):
+                        add_pending(key, text, getter)
+
+                newest = ms[0].id
+                if newest > last_event_id.get(gid, 0):
+                    stale[gid] += 1
+                else:
+                    stale[gid] = 0
+                if stale[gid] >= 3:
+                    log.warning("群組有新訊息但一直沒收到推送，重新連線")
+                    restart[0] = True
+                    await client.disconnect()
+                    return
+
+    if cfg["watchdog_seconds"] > 0:
+        asyncio.create_task(watchdog())
+
     log.info("開始監聽%s。按 Ctrl+C 結束。", "（測試模式，不會真的按）" if test_mode else "")
     await client.run_until_disconnected()
+    return "restart" if restart[0] else None
 
 
 def main():
@@ -428,7 +491,8 @@ def main():
         asyncio.run(dialogs_main(cfg))
         return
     try:
-        asyncio.run(run(cfg, args.test))
+        if asyncio.run(run(cfg, args.test)) == "restart":
+            sys.exit(75)  # run.sh 看到 75 會馬上重開
     except KeyboardInterrupt:
         sys.exit(130)  # 讓 run.sh 知道是使用者按 Ctrl+C，不要自動重開
 

@@ -11,6 +11,11 @@ while true; do
     command -v termux-wake-unlock >/dev/null && termux-wake-unlock
     break
   fi
+  if [ "$code" = 75 ]; then
+    echo "重新連線中…"
+    sleep 2
+    continue
+  fi
   echo "程式意外結束（代碼 $code），10 秒後重開"
   sleep 10
 done
