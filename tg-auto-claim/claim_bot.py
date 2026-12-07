@@ -27,6 +27,7 @@ from telethon.errors import (
     FloodWaitError,
     MessageIdInvalidError,
 )
+from telethon.tl import types as tl_types
 from telethon.tl.functions.messages import GetBotCallbackAnswerRequest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -81,7 +82,8 @@ def load_config():
         "delay_from": (b.get("delay_from", "message").strip().lower() or "message"),
         "poll_seconds": max(0.0, b.getfloat("poll_seconds", fallback=60)),
         "poll_interval": max(0.1, b.getfloat("poll_interval", fallback=0.4)),
-        "watchdog_seconds": max(0.0, b.getfloat("watchdog_seconds", fallback=20)),
+        "watchdog_seconds": max(0.0, b.getfloat("watchdog_seconds", fallback=5)),
+        "stall_seconds": max(10.0, b.getfloat("stall_seconds", fallback=60)),
         "dm_from": [as_peer(x) for x in split_list(s.get("forward_dm_from", ""))],
         "forward_enabled": s.getboolean("enabled", fallback=True),
     }
@@ -364,6 +366,17 @@ async def run(cfg, test_mode):
             return
         add_pending((event.chat_id, msg.id), text, event.get_input_chat)
 
+    async def handle_raw(update):
+        # 任何新訊息（包含系統訊息）都算「有收到推送」
+        if isinstance(update, (tl_types.UpdateNewChannelMessage, tl_types.UpdateNewMessage)):
+            try:
+                cid = utils.get_peer_id(update.message.peer_id)
+            except Exception:  # noqa: BLE001
+                return
+            if cid in group_ids and update.message.id > last_event_id.get(cid, 0):
+                last_event_id[cid] = update.message.id
+
+    client.add_event_handler(handle_raw, events.Raw())
     client.add_event_handler(handle_group, events.NewMessage(chats=list(group_ids)))
     client.add_event_handler(handle_group, events.MessageEdited(chats=list(group_ids)))
 
@@ -416,7 +429,7 @@ async def run(cfg, test_mode):
     async def watchdog():
         """定期抓群組最新訊息：補抓 Telegram 沒推送的群發；推送斷掉就重新連線。"""
         peers = {gid: await client.get_input_entity(gid) for gid in group_ids}
-        stale = {gid: 0 for gid in group_ids}
+        stale_since = {gid: None for gid in group_ids}
         for gid, peer in peers.items():  # 以開始時的最新訊息為起點
             ms = await client.get_messages(peer, limit=1)
             last_event_id[gid] = max(last_event_id.get(gid, 0), ms[0].id if ms else 0)
@@ -449,19 +462,24 @@ async def run(cfg, test_mode):
                     if m.date and (now_utc - m.date).total_seconds() > 120:
                         continue
                     log.info("群發 %s：Telegram 沒推送，由看門狗補抓", dispatch_id(text))
-                    if not await process(m, gid, getter, "（看門狗補抓）"):
+                    if pick_button(m, cfg) is not None:
+                        asyncio.create_task(process(m, gid, getter, "（看門狗補抓）"))
+                    elif not await process(m, gid, getter, "（看門狗補抓）"):
                         add_pending(key, text, getter)
 
-                newest = ms[0].id
+                # 只看一般訊息（系統訊息如「某某加入群組」不會觸發新訊息事件）
+                newest = max((m.id for m in ms if isinstance(m, tl_types.Message)), default=0)
                 if newest > last_event_id.get(gid, 0):
-                    stale[gid] += 1
+                    if stale_since[gid] is None:
+                        stale_since[gid] = loop.time()
+                    elif loop.time() - stale_since[gid] >= cfg["stall_seconds"]:
+                        log.warning("群組超過 %g 秒有新訊息卻沒收到推送，重新連線",
+                                    cfg["stall_seconds"])
+                        restart[0] = True
+                        await client.disconnect()
+                        return
                 else:
-                    stale[gid] = 0
-                if stale[gid] >= 3:
-                    log.warning("群組有新訊息但一直沒收到推送，重新連線")
-                    restart[0] = True
-                    await client.disconnect()
-                    return
+                    stale_since[gid] = None
 
     if cfg["watchdog_seconds"] > 0:
         asyncio.create_task(watchdog())
